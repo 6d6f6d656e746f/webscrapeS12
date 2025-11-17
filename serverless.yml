@@ -1,4 +1,4 @@
-org: geraldocolchado
+org: valentinoc
 service: api-web-scraping
 
 provider:
@@ -9,7 +9,7 @@ provider:
   timeout: 29
   # Usar el role LabRole del laboratorio (se mantiene tal como el usuario solicitó).
   iam:
-    role: arn:aws:iam::606646193182:role/LabRole
+    role: arn:aws:iam::175670145706:role/LabRole
 
 functions:
   scrape_table:

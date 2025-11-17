@@ -1,2 +1,4 @@
 beautifulsoup4==4.9.3
 requests==2.25.1
+boto3==1.26.0
+python-dateutil==2.8.2

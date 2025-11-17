@@ -24,7 +24,13 @@ IGP_URL = "https://ultimosismo.igp.gob.pe/ultimo-sismo/sismos-reportados"
 
 
 def fetch_page(url=IGP_URL, timeout=10):
-    resp = requests.get(url, timeout=timeout)
+    """Obtiene el HTML de la página IGP con headers apropiados."""
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36',
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'es-PE,es;q=0.9,en;q=0.8',
+    }
+    resp = requests.get(url, headers=headers, timeout=timeout)
     resp.raise_for_status()
     return resp.text
 
@@ -38,8 +44,12 @@ def make_id(record):
 def parse_igp_html(html, limit=10):
     """Parsea el HTML de la página IGP y devuelve hasta `limit` registros.
 
-    Se intenta ser tolerante a cambios en la estructura: busca la primera tabla
-    con encabezados que contengan palabras clave como 'Hora', 'Magnitud', 'Lat', 'Lon', 'Profundidad'.
+    El sitio IGP muestra una tabla con columnas:
+    - Código IGP (ej: IGP/CENSIS/RS 2025-0762)
+    - Lugar/Ubicación
+    - Fecha/Hora
+    - Magnitud
+    - Link al reporte
     """
     soup = BeautifulSoup(html, 'html.parser')
 
@@ -47,106 +57,125 @@ def parse_igp_html(html, limit=10):
     candidate_tables = soup.find_all('table')
     table = None
     for t in candidate_tables:
-        headers = [th.get_text(strip=True).lower() for th in t.find_all('th')]
-        header_join = ' '.join(headers)
-        if any(k in header_join for k in ('magnitud', 'profundidad', 'lat', 'lon', 'hora', 'fecha', 'lugar')):
+        # Buscar por estructura de DataTable o contenido típico
+        text_content = t.get_text(' ', strip=True).lower()
+        if 'magnitud' in text_content or 'igp/censis' in text_content:
             table = t
             break
 
     if table is None:
-        # fallback: maybe rows are in divs
-        rows = []
-        for li in soup.select('li'):
-            text = li.get_text(' ', strip=True)
-            if 'magnitud' in text.lower():
-                rows.append({'raw': text})
-        return rows[:limit]
+        logger.warning("No se encontró tabla de sismos. La página puede cargar datos dinámicamente.")
+        return []
 
-    headers = [th.get_text(strip=True).lower() for th in table.find_all('th')]
     results = []
-    for row in table.find_all('tr'):
+    tbody = table.find('tbody')
+    if tbody:
+        rows = tbody.find_all('tr')
+    else:
+        rows = table.find_all('tr')
+    
+    for row in rows:
         cells = row.find_all(['td', 'th'])
-        if not cells or len(cells) < 2:
+        if not cells or len(cells) < 4:
             continue
-        # align cells to headers if possible
-        if len(headers) and len(cells) >= len(headers):
-            item = {}
-            for i, h in enumerate(headers):
-                text = cells[i].get_text(' ', strip=True)
-                item[h] = text
-        else:
-            # generic: join cell texts
-            item = {'cols': [c.get_text(' ', strip=True) for c in cells]}
-
-        # normalize common fields
+        
+        # Extraer valores de las celdas
+        cell_texts = [c.get_text(' ', strip=True) for c in cells]
+        
+        # Detectar si es fila de encabezado
+        if any('magnitud' in txt.lower() or 'fecha' in txt.lower() for txt in cell_texts):
+            continue
+        
         record = {}
-        # Fecha / Hora
-        for k in ('fecha', 'hora', 'fecha/hora', 'fecha y hora'):
-            if k in item:
-                try:
-                    dt = dateparser.parse(item[k], dayfirst=True)
-                    record['fecha'] = dt.isoformat()
-                except Exception:
-                    record['fecha'] = item[k]
+        
+        # Estructura esperada: [Código IGP, Lugar, Fecha/Hora, Magnitud, Link]
+        # O puede variar según la versión del sitio
+        
+        if len(cell_texts) >= 4:
+            # Intento 1: Identificar columnas por contenido
+            codigo_igp = None
+            lugar = None
+            fecha_hora = None
+            magnitud = None
+            
+            for i, txt in enumerate(cell_texts):
+                txt_lower = txt.lower()
+                
+                # Código IGP (contiene IGP/CENSIS/RS)
+                if 'igp/censis' in txt_lower or 'rs 20' in txt_lower:
+                    codigo_igp = txt
+                    record['codigo_igp'] = txt
+                
+                # Fecha (contiene / y :)
+                elif '/' in txt and ':' in txt and not fecha_hora:
+                    fecha_hora = txt
+                    try:
+                        dt = dateparser.parse(txt, dayfirst=True)
+                        record['fecha'] = dt.isoformat()
+                        record['fecha_raw'] = txt
+                    except Exception as e:
+                        logger.warning(f"No se pudo parsear fecha '{txt}': {e}")
+                        record['fecha'] = txt
+                
+                # Magnitud (número decimal pequeño, típicamente 3.0-9.0)
+                elif txt.replace('.', '').replace(',', '').isdigit() and not magnitud:
+                    try:
+                        mag_float = float(txt.replace(',', '.'))
+                        if 2.0 <= mag_float <= 10.0:
+                            magnitud = txt
+                            record['magnitud'] = txt
+                    except:
+                        pass
+                
+                # Lugar (texto descriptivo, contiene "km", "al", ubicación)
+                elif 'km' in txt_lower and not lugar:
+                    lugar = txt
+                    record['lugar'] = txt
+            
+            # Si no se identificó por contenido, usar posiciones estándar
+            if not record:
+                # Formato común: [vacio/codigo, lugar, fecha, magnitud, link]
+                if len(cell_texts) == 5:
+                    record['codigo_igp'] = cell_texts[0]
+                    record['lugar'] = cell_texts[1]
+                    record['fecha_raw'] = cell_texts[2]
+                    record['magnitud'] = cell_texts[3]
+                    try:
+                        dt = dateparser.parse(cell_texts[2], dayfirst=True)
+                        record['fecha'] = dt.isoformat()
+                    except:
+                        record['fecha'] = cell_texts[2]
+                elif len(cell_texts) == 4:
+                    # Sin columna de código
+                    record['lugar'] = cell_texts[0]
+                    record['fecha_raw'] = cell_texts[1]
+                    record['magnitud'] = cell_texts[2]
+                    try:
+                        dt = dateparser.parse(cell_texts[1], dayfirst=True)
+                        record['fecha'] = dt.isoformat()
+                    except:
+                        record['fecha'] = cell_texts[1]
+        
+        # Añadir metadata
+        if record and ('lugar' in record or 'magnitud' in record):
+            record['fuente'] = 'IGP'
+            
+            # Limpiar strings
+            for k, v in list(record.items()):
+                if isinstance(v, str):
+                    record[k] = v.strip()
+            
+            # Generar ID determinístico
+            record['id'] = make_id(record)
+            
+            results.append(record)
+            
+            if len(results) >= limit:
                 break
-
-        # Lat / Lon
-        for k in ('lat', 'latitud', 'latitude'):
-            if k in item:
-                record['lat'] = item[k]
-                break
-        for k in ('lon', 'long', 'longitud', 'longitude'):
-            if k in item:
-                record['lon'] = item[k]
-                break
-
-        # profundidad
-        for k in ('profundidad', 'depth'):
-            if k in item:
-                record['profundidad'] = item[k]
-                break
-
-        # magnitud
-        for k in ('magnitud', 'mag', 'magnitude'):
-            if k in item:
-                record['magnitud'] = item[k]
-                break
-
-        # lugar / ubicacion
-        for k in ('lugar', 'ubicación', 'ubicacion', 'lugar/ubicación'):
-            if k in item:
-                record['lugar'] = item[k]
-                break
-
-        # if any key missing, try to extract from cols
-        if 'cols' in item and not record:
-            cols = item['cols']
-            # best-effort mapping by common positions
-            try:
-                record['fecha'] = dateparser.parse(cols[0], dayfirst=True).isoformat()
-            except Exception:
-                record['fecha'] = cols[0]
-            if len(cols) >= 6:
-                record.setdefault('lat', cols[1])
-                record.setdefault('lon', cols[2])
-                record.setdefault('profundidad', cols[3])
-                record.setdefault('magnitud', cols[4])
-                record.setdefault('lugar', cols[5])
-
-        # source
-        record['fuente'] = 'IGP'
-        # clean strings
-        for k, v in list(record.items()):
-            if isinstance(v, str):
-                record[k] = v.strip()
-
-        # id determinístico
-        record['id'] = make_id(record)
-
-        results.append(record)
-        if len(results) >= limit:
-            break
-
+    
+    if not results:
+        logger.warning(f"No se extrajeron datos. HTML preview: {html[:500]}")
+    
     return results
 
 

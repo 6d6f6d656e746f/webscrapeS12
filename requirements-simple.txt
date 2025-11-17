@@ -1,0 +1,10 @@
+# Dependencias básicas (siempre necesarias)
+beautifulsoup4
+requests
+boto3
+python-dateutil
+
+# Dependencias para Selenium (instalar si usas scrap_table_selenium.py)
+# Descomenta las siguientes líneas si necesitas Selenium:
+# selenium
+# webdriver-manager
